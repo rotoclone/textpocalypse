@@ -1006,7 +1006,7 @@ pub fn spawn_room(room: Room, coords: Coordinates, world: &mut World) -> Entity 
 }
 
 /// Connects the provided entities with open connections.
-fn connect_open(room_1: Entity, dir: Direction, room_2: Entity, world: &mut World) {
+pub fn connect_open(room_1: Entity, dir: Direction, room_2: Entity, world: &mut World) {
     let connection_1 = world
         .spawn(Connection {
             direction: dir,

@@ -313,6 +313,20 @@ pub fn try_perform_queued_actions(world: &mut World) -> bool {
 
         let entities_with_actions = sort_entities_with_actions(entities_with_actions, world);
 
+        // if the first one to act is a player whose action is invalid, let them do something else before anybody acts
+        // (only the first one, because what the others need to do might depend on what happens before it's their turn)
+        let first_entity = entities_with_actions[0];
+        if world.get::<Player>(first_entity).is_some() {
+            let Some((action, state)) =
+                determine_action_to_perform(first_entity, world, |a, _| a.may_require_tick())
+            else {
+                continue;
+            };
+
+            // put back the action since it's not time to perform it yet
+            put_action_back_in_queue(action, state, first_entity, world);
+        }
+
         let mut results = Vec::new();
         let mut entities_with_performed_actions: HashSet<Entity> = HashSet::new();
 
@@ -627,4 +641,196 @@ fn interrupt_action(action: &dyn Action, entity: Entity, world: &mut World) {
         },
         world,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        action::{ActionNotificationSender, MoveAction},
+        component::{CombatRange, CombatState, EquippedItems, Room, Vitals},
+        game_map::Coordinates,
+        handle_input,
+        test_utils::{spawn_entity_in_location, TestPlayer},
+        world_setup::{connect_open, spawn_room},
+        Color, Direction, Game, MapIcon, SpawnRoom, Time,
+    };
+
+    use super::*;
+
+    #[test]
+    fn invalid_action_does_not_take_a_tick() {
+        let (game, [player]) = set_up_game();
+
+        // there's no message about the NPC leaving, because it has to wait until the player does something valid
+        assert_eq!(
+            vec!["You already have your medium thing."],
+            enter("get medium thing", &player, &game)
+        );
+        assert_ticks_passed(0, &game);
+    }
+
+    #[test]
+    fn throw_at_target_that_left_does_not_take_a_tick() {
+        let (game, [player]) = set_up_game();
+
+        assert_eq!(
+            vec![
+                "You take out your water bottle.",
+                "The entity npc name walks north.",
+                "the entity npc name isn't here.",
+            ],
+            enter("throw bottle at entity npc name", &player, &game)
+        );
+        // only taking out the bottle took a tick
+        assert_ticks_passed(1, &game);
+    }
+
+    #[test]
+    fn invalid_action_does_not_use_up_action_of_next_player() {
+        let (game, [player_1, player_2]) = set_up_game();
+
+        assert_eq!(vec!["Action queued."], enter("wait", &player_2, &game));
+
+        assert_eq!(
+            vec!["You already have your medium thing."],
+            enter("get medium thing", &player_1, &game)
+        );
+        assert_ticks_passed(0, &game);
+
+        // now both of them wait
+        let expected_messages = vec![
+            "You wait for a few seconds.",
+            "The entity npc name walks north.",
+        ];
+        assert_eq!(expected_messages, enter("wait", &player_1, &game));
+        assert_eq!(expected_messages, receive_messages(&player_2));
+        assert_ticks_passed(1, &game);
+    }
+
+    #[test]
+    fn invalid_action_does_not_affect_next_player() {
+        let (game, [player_1, player_2, player_3]) = set_up_game();
+        CombatState::set_in_combat(
+            player_2.entity,
+            player_3.entity,
+            CombatRange::Long,
+            &mut game.world.write().unwrap(),
+        );
+        enter("equip bottle", &player_2, &game);
+        enter("wait", &player_3, &game);
+        enter("wait", &player_1, &game);
+
+        // player 3's action might interact with player 2's action, so that one gets looked at before it's player 2's turn
+        enter("drop bottle", &player_2, &game);
+        enter("approach", &player_3, &game);
+        enter("get medium thing", &player_1, &game);
+
+        // the bottle would've been unequipped if player 2's action had been looked at
+        let world = game.world.read().unwrap();
+        let equipped_items = world.get::<EquippedItems>(player_2.entity).unwrap();
+        assert_eq!(1, equipped_items.get_items().len());
+    }
+
+    #[test]
+    fn invalid_action_takes_a_tick_if_somebody_already_acted() {
+        let (game, [player_1, player_2]) = set_up_game();
+
+        assert_eq!(vec!["Action queued."], enter("wait", &player_1, &game));
+
+        assert_eq!(
+            vec![
+                "You already have your medium thing.",
+                "The entity npc name walks north.",
+            ],
+            enter("get medium thing", &player_2, &game)
+        );
+        assert_ticks_passed(1, &game);
+    }
+
+    /// Handles input from the provided player, and returns the messages they receive because of it
+    fn enter(input: &str, player: &TestPlayer, game: &Game) -> Vec<String> {
+        // skip past any previous messages (like a description of the room the player spawned in)
+        player.message_receiver.drain();
+        handle_input(&game.world, input.to_string(), player.entity);
+
+        receive_messages(player)
+    }
+
+    /// Gets the contents of all the messages the provided player hasn't seen yet
+    fn receive_messages(player: &TestPlayer) -> Vec<String> {
+        player
+            .message_receiver
+            .drain()
+            .map(|(message, _)| match message {
+                GameMessage::Error(content) | GameMessage::Message { content, .. } => content,
+                m => panic!("Unexpected message: {m:?}"),
+            })
+            .collect()
+    }
+
+    /// Asserts that the provided number of ticks have happened since the game started
+    fn assert_ticks_passed(expected_ticks: u32, game: &Game) {
+        let mut expected_time = Time::new();
+        for _ in 0..expected_ticks {
+            expected_time.tick();
+        }
+
+        let world = game.world.read().unwrap();
+        assert_eq!(&expected_time, world.resource::<Time>());
+    }
+
+    /// Creates a game with players who act in the order they're returned, and an NPC that's about to walk north and then come back
+    fn set_up_game<const NUM_PLAYERS: usize>() -> (Game, [TestPlayer; NUM_PLAYERS]) {
+        let mut game = Game::new(GameOptions {
+            skip_worldgen: true,
+            ..GameOptions::default()
+        });
+
+        let mut world = game.world.write().unwrap();
+        let [south_room, north_room] = [0, 1].map(|y| {
+            spawn_room(
+                Room {
+                    name: "room name".to_string(),
+                    description: "it's a room".to_string(),
+                    map_icon: MapIcon::new_uniform(Color::Black, Color::White, ['[', ']']),
+                },
+                Coordinates {
+                    x: 0,
+                    y,
+                    z: 0,
+                    parent: None,
+                },
+                &mut world,
+            )
+        });
+        connect_open(south_room, Direction::North, north_room, &mut world);
+        let spawn_room_coords = world.get::<Coordinates>(south_room).unwrap().clone();
+        world.insert_resource(SpawnRoom(spawn_room_coords));
+
+        let npc = spawn_entity_in_location("npc", south_room, &mut world);
+        world.entity_mut(npc).insert(Vitals::new());
+        for direction in [Direction::North, Direction::South] {
+            ActionQueue::queue(
+                &mut world,
+                npc,
+                Box::new(MoveAction {
+                    direction,
+                    notification_sender: ActionNotificationSender::new(),
+                }),
+            );
+        }
+        drop(world);
+
+        let players = std::array::from_fn(|i| {
+            let (entity, command_sender, message_receiver) =
+                game.add_player(format!("player {}", i + 1));
+            TestPlayer {
+                entity,
+                command_sender,
+                message_receiver,
+            }
+        });
+
+        (game, players)
+    }
 }
